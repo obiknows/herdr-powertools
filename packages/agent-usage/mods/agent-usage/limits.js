@@ -256,8 +256,8 @@ export function widgetRows(claude, codex, now, extras = {}) {
   const agy = extras.antigravity;
   if (agy?.week || (agy && agy.pct != null)) {
     const week = agy.week ?? agy;
-    add("antigravity", "Antigravity", week, WEEK_MS);
-    if (agy.fiveHour) add("antigravity", "Antigravity 5h", agy.fiveHour, 5 * HOUR_MS);
+    add("antigravity", agentLabel("antigravity"), week, WEEK_MS);
+    if (agy.fiveHour) add("antigravity", `${agentLabel("antigravity")} 5h`, agy.fiveHour, 5 * HOUR_MS);
   }
   const cur = extras.cursor;
   if (cur?.week || (cur && cur.pct != null)) {

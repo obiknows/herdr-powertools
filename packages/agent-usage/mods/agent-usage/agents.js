@@ -4,7 +4,7 @@
 export const AGENTS = [
   { id: "claude", label: "Claude", icon: "icons/claude.svg", est: false, stale: true },
   { id: "codex", label: "Codex", icon: "icons/codex.svg", est: true, stale: false },
-  { id: "antigravity", label: "Antigravity", icon: "icons/antigravity.svg", est: false, stale: false },
+  { id: "antigravity", label: "Agy", icon: "icons/antigravity.svg", est: false, stale: false },
   { id: "cursor", label: "Cursor", icon: "icons/cursor.svg", est: false, stale: false },
 ];
 

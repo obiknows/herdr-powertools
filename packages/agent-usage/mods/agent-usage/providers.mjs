@@ -105,6 +105,20 @@ function parseAntigravityStatus(raw, at) {
   return statusToLimits(groups, plan, at);
 }
 
+function resetTimeMs(value, at) {
+  if (typeof value === 'string') {
+    const t = Date.parse(value);
+    // agy sometimes reports the Unix epoch when a 5h window is unused — ignore it.
+    if (Number.isFinite(t) && t > 1e12) return t;
+    return null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const t = value > 1e12 ? value : value * 1000;
+    return t > 1e12 ? t : null;
+  }
+  return null;
+}
+
 function parseStatuslineQuota(doc, at) {
   const quota = doc?.quota;
   if (!quota || typeof quota !== 'object') return null;
@@ -115,11 +129,8 @@ function parseStatuslineQuota(doc, at) {
       if (!b || typeof b !== 'object') continue;
       const fraction = typeof b.remaining_fraction === 'number' ? b.remaining_fraction : null;
       if (fraction === null) continue;
-      let resetsAt = null;
-      if (typeof b.reset_time === 'string') {
-        const t = Date.parse(b.reset_time);
-        if (Number.isFinite(t)) resetsAt = t;
-      } else if (typeof b.reset_in_seconds === 'number') {
+      let resetsAt = resetTimeMs(b.reset_time, at);
+      if (resetsAt == null && typeof b.reset_in_seconds === 'number') {
         resetsAt = at + b.reset_in_seconds * 1000;
       }
       const g = groups.get(group);
@@ -134,12 +145,48 @@ function parseStatuslineQuota(doc, at) {
   return statusToLimits(groups, doc.plan ?? null, at);
 }
 
+/** `agy -p /usage --output-format json` → the statusline-shaped quota doc. */
+export function parseAgyUsageJson(text) {
+  let o = null;
+  for (const line of String(text ?? '').split('\n')) {
+    if (!line.includes('"command"')) continue;
+    try { o = JSON.parse(line); } catch { /* keep scanning */ }
+  }
+  if (!o) {
+    try { o = JSON.parse(String(text ?? '')); } catch { return null; }
+  }
+  const groups = o?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+  const quota = {};
+  for (const g of groups) {
+    for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+      if (b?.id) quota[b.id] = b;
+    }
+  }
+  return Object.keys(quota).length ? { quota, plan: null } : null;
+}
+
+function runAgyUsage(home) {
+  // Fixture --home trees must not spawn a real login flow.
+  if (home && path.resolve(home) !== path.resolve(os.homedir())) return null;
+  try {
+    const r = spawnSync('agy', ['-p', '/usage', '--output-format', 'json', '--log-file', '/dev/null'], {
+      encoding: 'utf8',
+      timeout: 20000,
+      env: { ...process.env, HOME: home || os.homedir() },
+    });
+    if (r.status !== 0) return null;
+    return parseAgyUsageJson(r.stdout || '');
+  } catch { return null; }
+}
+
 function statusToLimits(groups, plan, at) {
   const gemini = groups.get('gemini');
   const other = groups.get('other');
   const gemini5h = groups.get('gemini5h');
   const other5h = groups.get('other5h');
-  const weekSrc = gemini || other;
+  // Most-used weekly pool (lowest remaining) — usually Claude/GPT on this account.
+  const weekSrc = [gemini, other].filter(Boolean).sort((a, b) => a.fraction - b.fraction)[0];
   if (!weekSrc) return null;
   const week = {
     pct: clampPct((1 - weekSrc.fraction) * 100),
@@ -148,12 +195,15 @@ function statusToLimits(groups, plan, at) {
     trail: [],
     restarts: [],
   };
-  const fiveSrc = gemini5h || other5h;
-  const fiveHour = fiveSrc ? {
-    pct: clampPct((1 - fiveSrc.fraction) * 100),
+  const fiveSrc = [gemini5h, other5h].filter(Boolean).sort((a, b) => a.fraction - b.fraction)[0];
+  // Skip an unused 5h window (agy reports 100% remaining with a far reset).
+  const fivePct = fiveSrc ? clampPct((1 - fiveSrc.fraction) * 100) : null;
+  const fiveHour = fiveSrc && fiveSrc.resetsAt && fivePct >= 1 ? {
+    pct: fivePct,
     resets: fiveSrc.resetsAt,
   } : null;
-  return { at, plan, week, fiveHour, weeks: [], source: gemini ? 'gemini' : 'other' };
+  const source = weekSrc === gemini ? 'gemini' : 'other';
+  return { at, plan, week, fiveHour, weeks: [], source };
 }
 
 function clampPct(n) {
@@ -161,8 +211,28 @@ function clampPct(n) {
   return Math.max(0, Math.min(100, n));
 }
 
-/** Antigravity limits from IDE state.vscdb and/or a statusline JSON cache. */
-export async function antigravityLimits(home, now = Date.now()) {
+const AGY_CACHE_TTL_MS = 4 * 60_000;
+
+function readAgyStatuslineCache(home, now, maxAge = Infinity) {
+  const caches = [
+    path.join(home, '.local', 'state', 'herdr-usage', 'antigravity-statusline.json'),
+    path.join(home, '.cache', 'herdr-agent-usage', 'antigravity-statusline.json'),
+  ];
+  for (const p of caches) {
+    try {
+      const st = fs.statSync(p);
+      const age = now - Math.round(st.mtimeMs);
+      if (age > maxAge) continue;
+      const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const lim = parseStatuslineQuota(doc, Math.round(st.mtimeMs));
+      if (lim?.week?.pct != null) return { ...lim, via: 'statusline' };
+    } catch {}
+  }
+  return null;
+}
+
+/** Antigravity limits: IDE vscdb, fresh local cache, then `agy /usage`. */
+export async function antigravityLimits(home, now = Date.now(), opts = {}) {
   for (const app of ['Antigravity IDE', 'Antigravity', 'antigravity']) {
     for (const file of vscdbCandidates(home, app)) {
       const db = await openDb(file);
@@ -178,19 +248,23 @@ export async function antigravityLimits(home, now = Date.now()) {
       } finally { db.close(); }
     }
   }
-  const caches = [
-    path.join(home, '.local', 'state', 'herdr-usage', 'antigravity-statusline.json'),
-    path.join(home, '.cache', 'herdr-agent-usage', 'antigravity-statusline.json'),
-  ];
-  for (const p of caches) {
-    try {
-      const st = fs.statSync(p);
-      const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
-      const lim = parseStatuslineQuota(doc, Math.round(st.mtimeMs));
-      if (lim?.week?.pct != null) return { ...lim, via: 'statusline' };
-    } catch {}
+  const fresh = readAgyStatuslineCache(home, now, AGY_CACHE_TTL_MS);
+  if (fresh) return fresh;
+  if (opts.allowCli !== false) {
+    const doc = runAgyUsage(home);
+    if (doc) {
+      const lim = parseStatuslineQuota(doc, now);
+      if (lim?.week?.pct != null) {
+        try {
+          const dir = path.join(home, '.local', 'state', 'herdr-usage');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'antigravity-statusline.json'), JSON.stringify({ ...doc, at: now }));
+        } catch {}
+        return { ...lim, via: 'agy' };
+      }
+    }
   }
-  return null;
+  return readAgyStatuslineCache(home, now);
 }
 
 // ---- Cursor ----------------------------------------------------------------

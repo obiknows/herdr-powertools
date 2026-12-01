@@ -57,6 +57,7 @@ const SETTLED_DAYS = 2; // a day at least this old is merged into history
 const TRAIL_WEEKS = 12; // weekly-limit trails kept
 // Cursor's DashboardService call is kept this long so --limits stays light for the sidebar.
 const CURSOR_TTL_MS = 4 * 60000;
+const AGY_TTL_MS = 4 * 60000;
 // A weekly reading this many points under the believed one can be a reset of the limit, not
 // noise (two servers a tick apart). Claude's (claudeStep) and Codex's (codexTrail) are believed
 // once a second reading at least CONFIRM_MS later says it too (Claude's at once when its
@@ -1364,6 +1365,7 @@ const limitsState = (l) => ({
   antigravityWeeks: l.antigravityWeeks ?? {},
   cursorWeeks: l.cursorWeeks ?? {},
   ...(l.cursorCache && typeof l.cursorCache === 'object' ? { cursorCache: l.cursorCache } : {}),
+  ...(l.antigravityCache && typeof l.antigravityCache === 'object' ? { antigravityCache: l.antigravityCache } : {}),
 });
 
 // A %-based weekly trail for Antigravity / Cursor: one sample a minute, keyed by reset time.
@@ -1393,30 +1395,42 @@ function extraWeek(l, field, lim) {
   return { key, changed };
 }
 
+function cachedExtra(cache, now, ttl) {
+  if (!cache || typeof cache !== 'object' || !cache.week || !Number.isFinite(cache.at) || now - cache.at >= ttl) return null;
+  return {
+    at: cache.at,
+    plan: cache.plan ?? null,
+    week: { ...cache.week, samples: cache.week.samples ?? [], trail: cache.week.trail ?? [], restarts: cache.week.restarts ?? [] },
+    fiveHour: cache.fiveHour ?? null,
+    weeks: [],
+    via: cache.via ?? 'cache',
+  };
+}
+
+function storeExtraCache(l, field, lim) {
+  if (!lim?.week) return;
+  l[field] = {
+    at: lim.at,
+    plan: lim.plan ?? null,
+    week: { pct: lim.week.pct, resets: lim.week.resets },
+    fiveHour: lim.fiveHour ?? null,
+    via: lim.via ?? null,
+  };
+}
+
 async function readExtraLimits(home, l, now) {
-  let antigravity = null, cursor = null;
-  try { antigravity = await antigravityLimits(home, now); } catch { /* fail closed */ }
-  const cache = l?.cursorCache;
-  if (cache && typeof cache === 'object' && cache.week && Number.isFinite(cache.at) && now - cache.at < CURSOR_TTL_MS) {
-    cursor = {
-      at: cache.at,
-      plan: cache.plan ?? null,
-      week: { ...cache.week, samples: cache.week.samples ?? [], trail: cache.week.trail ?? [], restarts: cache.week.restarts ?? [] },
-      fiveHour: cache.fiveHour ?? null,
-      weeks: [],
-      via: cache.via ?? 'cache',
-    };
-  } else {
+  let antigravity = cachedExtra(l?.antigravityCache, now, AGY_TTL_MS);
+  if (!antigravity) {
+    try {
+      // Skip the slow `agy` spawn when a fresh statusline cache already exists under home.
+      antigravity = await antigravityLimits(home, now, { allowCli: true });
+    } catch { /* fail closed */ }
+    if (antigravity?.week) storeExtraCache(l, 'antigravityCache', antigravity);
+  }
+  let cursor = cachedExtra(l?.cursorCache, now, CURSOR_TTL_MS);
+  if (!cursor) {
     try { cursor = await cursorLimits(home, now); } catch { /* fail closed */ }
-    if (cursor?.week) {
-      l.cursorCache = {
-        at: cursor.at,
-        plan: cursor.plan ?? null,
-        week: { pct: cursor.week.pct, resets: cursor.week.resets },
-        fiveHour: cursor.fiveHour ?? null,
-        via: cursor.via ?? null,
-      };
-    }
+    if (cursor?.week) storeExtraCache(l, 'cursorCache', cursor);
   }
   return { antigravity, cursor };
 }
@@ -1503,6 +1517,7 @@ function history(stateDir, res, limits, codex, now, extras = null) {
     const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {}, antigravityWeeks: {}, cursorWeeks: {} }));
     let lchanged = false;
     if (extras?.cursorCache) { l.cursorCache = extras.cursorCache; lchanged = true; }
+    if (extras?.antigravityCache) { l.antigravityCache = extras.antigravityCache; lchanged = true; }
     const xweeks = l.codexWeeks && typeof l.codexWeeks === 'object' ? l.codexWeeks : {};
     // Codex: every window the transcripts still hold joins the one kept under a reset close to
     // its own; the trail, its restarts and the reading are worked out again from both.
@@ -1583,6 +1598,7 @@ async function main(argv) {
           const lfile = path.join(stateDir, 'limits.json');
           const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {}, antigravityWeeks: {}, cursorWeeks: {} }));
           if (seed.cursorCache) l.cursorCache = seed.cursorCache;
+          if (seed.antigravityCache) l.antigravityCache = seed.antigravityCache;
           let changed = false, key = null, akey = null, ckey = null;
           if (limits) {
             const r = claudeWeek(l, limits);
@@ -1658,6 +1674,7 @@ async function main(argv) {
   let extras = { antigravity: null, cursor: null };
   try { extras = await readExtraLimits(home, seed, now); } catch {}
   extras.cursorCache = seed.cursorCache ?? null;
+  extras.antigravityCache = seed.antigravityCache ?? null;
   let rows = res.rows;
   let sessions = res.sessions;
   if (stateDir) {

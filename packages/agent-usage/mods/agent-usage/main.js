@@ -610,33 +610,40 @@ export default class Usage extends View {
     const lx = s?.codex;
     const verdicts = [];
     const rulers = [];
+    // Week then that agent's short windows, so a Claude 5h bar sits under Claude — not after
+    // Cursor where it looks like another agent (and gets read as Antigravity).
     for (const agent of AGENT_IDS) {
       const w = weeks[agent];
-      if (!w || w.none) continue;
-      const b = limitBlock(w.pct, w.end, WEEK_MS, now);
-      if (!b) continue;
-      const planName = agent === "codex" ? plan(lx?.plan)
-        : agent === "cursor" ? plan(s?.cursor?.plan)
-        : agent === "antigravity" ? plan(s?.antigravity?.plan)
-        : null;
-      verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
-      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: planName, block: b, view: w });
-    }
-    // The shorter windows, when there is a reading of one.
-    const fh = weeks.claude?.fiveHour;
-    if (fh && fh.pct != null && fh.resets) {
-      const b = limitBlock(fh.pct, fh.resets, 5 * HOUR_MS, now);
-      if (b) rulers.push({ id: "claude-5h", agent: "claude", week: false, name: "Claude 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
-    }
-    const agy5 = weeks.antigravity?.fiveHour;
-    if (agy5 && agy5.pct != null && agy5.resets) {
-      const b = limitBlock(agy5.pct, agy5.resets, 5 * HOUR_MS, now);
-      if (b) rulers.push({ id: "antigravity-5h", agent: "antigravity", week: false, name: "Antigravity 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
-    }
-    for (const x of [lx?.primary, lx?.secondary]) {
-      if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
-      const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
-      if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 hours" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+      if (w && !w.none) {
+        const b = limitBlock(w.pct, w.end, WEEK_MS, now);
+        if (b) {
+          const planName = agent === "codex" ? plan(lx?.plan)
+            : agent === "cursor" ? plan(s?.cursor?.plan)
+            : agent === "antigravity" ? plan(s?.antigravity?.plan)
+            : null;
+          verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
+          rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: planName, block: b, view: w });
+        }
+      }
+      if (agent === "claude") {
+        const fh = w?.fiveHour ?? weeks.claude?.fiveHour;
+        if (fh && fh.pct != null && fh.resets) {
+          const b = limitBlock(fh.pct, fh.resets, 5 * HOUR_MS, now);
+          if (b) rulers.push({ id: "claude-5h", agent: "claude", week: false, name: "Claude 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
+        }
+      } else if (agent === "codex") {
+        for (const x of [lx?.primary, lx?.secondary]) {
+          if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
+          const b = limitBlock(x.pct, x.resets, x.windowMinutes * 60_000, now);
+          if (b) rulers.push({ id: `codex-${x.windowMinutes}`, agent: "codex", week: false, name: x.windowMinutes === 300 ? "Codex 5 hours" : `Codex ${dur(x.windowMinutes * 60_000)}`, plan: null, block: b, windowMs: x.windowMinutes * 60_000 });
+        }
+      } else if (agent === "antigravity") {
+        const agy5 = w?.fiveHour ?? weeks.antigravity?.fiveHour;
+        if (agy5 && agy5.pct != null && agy5.resets) {
+          const b = limitBlock(agy5.pct, agy5.resets, 5 * HOUR_MS, now);
+          if (b) rulers.push({ id: "antigravity-5h", agent: "antigravity", week: false, name: `${AGENTS.antigravity} 5 hours`, plan: null, block: b, windowMs: 5 * HOUR_MS });
+        }
+      }
     }
     const weekly = rulers.filter((r) => r.week);
     const worst = byDanger(weekly)[0]?.agent ?? Object.keys(weeks)[0] ?? "claude";

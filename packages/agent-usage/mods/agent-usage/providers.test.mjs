@@ -1,7 +1,7 @@
 // node --test providers.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDashboardUsage, parseStatuslineQuota, recordWeekTrail } from './providers.mjs';
+import { parseDashboardUsage, parseStatuslineQuota, parseAgyUsageJson, recordWeekTrail } from './providers.mjs';
 
 const now = Date.now();
 const resets = now + 3 * 86_400_000;
@@ -49,6 +49,33 @@ test('Antigravity statusline cache: gemini weekly fraction', () => {
 test('Antigravity statusline: no quota → null', () => {
   assert.equal(parseStatuslineQuota({}, now), null);
   assert.equal(parseStatuslineQuota({ quota: {} }, now), null);
+});
+
+test('agy /usage JSON: most-used weekly pool + ignore epoch 5h reset', () => {
+  const text = JSON.stringify({
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          { name: 'Gemini Models', buckets: [
+            { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 1, reset_time: '2026-12-08T08:19:24Z' },
+            { id: 'gemini-5h', window: '5h', remaining_fraction: 0.4, reset_time: '2026-12-01T13:19:24Z' },
+          ]},
+          { name: 'Claude and GPT models', buckets: [
+            { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.84, reset_time: '2026-12-02T21:29:29Z' },
+            { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' },
+          ]},
+        ],
+      },
+    },
+  });
+  const doc = parseAgyUsageJson(text);
+  const lim = parseStatuslineQuota(doc, now);
+  assert.ok(Math.abs(lim.week.pct - 16) < 0.1);
+  assert.equal(lim.source, 'other');
+  assert.ok(lim.fiveHour);
+  assert.ok(Math.abs(lim.fiveHour.pct - 60) < 0.1);
+  assert.ok(lim.fiveHour.resets > 1e12);
 });
 
 test('week trail records a sample when pct moves', () => {
