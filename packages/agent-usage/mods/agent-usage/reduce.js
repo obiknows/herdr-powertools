@@ -119,15 +119,18 @@ export function prepare(docs, now) {
   const top = [];
   const recent = new Map();
   const docker = {};
-  let claude = null, codex = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
+  let claude = null, codex = null, antigravity = null, cursor = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
   for (const { machine, doc } of docs) {
     if (!doc || !Array.isArray(doc.rows)) continue;
     if (machine === null) { older = doc.older ?? null; tz = doc.tz ?? null; }
     if (doc.took?.volumesBlocked) blocked = true;
     if (typeof doc.took?.docker === "string") docker[machine ?? ""] = doc.took.docker;
     const lc = doc.limits?.claude, lx = doc.limits?.codex;
+    const la = doc.limits?.antigravity, lu = doc.limits?.cursor;
     if (lc && (!claude || lc.at > claude.at)) claude = lc;
     if (lx && (!codex || lx.at > codex.at)) codex = lx;
+    if (la && (!antigravity || la.at > antigravity.at)) antigravity = la;
+    if (lu && (!cursor || lu.at > cursor.at)) cursor = lu;
     for (const r of doc.rows) {
       const p = project(machine, r.project ?? "");
       const dm = day(r.d);
@@ -197,7 +200,7 @@ export function prepare(docs, now) {
   top.sort((a, b) => b.tok - a.tok);
   // blocked: OrbStack's volumes did not answer on some machine (collector v1).
   return {
-    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, older, firstClaude, firstDay, tz, blocked,
+    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, antigravity, cursor, older, firstClaude, firstDay, tz, blocked,
     top, docker, hasRecent: docs.some(({ doc }) => Array.isArray(doc?.recent)),
     recent: [...recent.values()].sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
       .map((x) => ({ ...x, cost60: round2(x.cost60) })),
@@ -206,7 +209,7 @@ export function prepare(docs, now) {
 
 // One entry a project and agent: { p, agent, tok60, cost60, est, n15, n60, last }.
 function addRecent(map, p, x) {
-  const agent = x.agent === "codex" ? "codex" : "claude";
+  const agent = typeof x.agent === "string" && x.agent ? x.agent : "claude";
   const k = `${agent}\n${p}`;
   const o = map.get(k) ?? { p, agent, tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
   const cost = x.cost60 ?? 0;
@@ -217,13 +220,17 @@ function addRecent(map, p, x) {
 }
 
 // Each agent's Burning now: its first `most` projects of the last hour (by tokens), and what is
-// left as a count and tokens. → { claude: { rows, more, moreTok }, codex: { ... } }
+// left as a count and tokens. → { claude: { rows, more, moreTok }, codex: { ... }, … }
 export function burning(recent, most) {
   const out = {};
-  for (const agent of ["claude", "codex"]) {
+  const agents = [...new Set(recent.map((x) => x.agent))];
+  for (const agent of agents.length ? agents : ["claude", "codex"]) {
     const mine = recent.filter((x) => x.agent === agent);
     const rest = mine.slice(most);
     out[agent] = { rows: mine.slice(0, most), more: rest.length, moreTok: rest.reduce((a, x) => a + x.tok60, 0) };
+  }
+  for (const agent of ["claude", "codex"]) {
+    if (!out[agent]) out[agent] = { rows: [], more: 0, moreTok: 0 };
   }
   return out;
 }
@@ -249,9 +256,9 @@ function rank(rows, w) {
   return [...m].sort((a, b) => b[1] - a[1]);
 }
 
-// One agent's weekly limit (`agent`: "claude" or "codex"), at `now`.
+// One agent's weekly limit (`agent`: registry id), at `now`.
 export function weekView(data, now, agent = "claude") {
-  const lim = agent === "codex" ? data.codex : data.claude;
+  const lim = data[agent] ?? null;
   const week = lim?.week;
   const earlier = (Array.isArray(lim?.weeks) ? lim.weeks : [])
     .filter((w) => w && typeof w.peak === "number" && (!week?.resets || w.resets < week.resets - 3 * HOUR_MS))

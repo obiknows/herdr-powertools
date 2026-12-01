@@ -53,6 +53,8 @@ const data = prepare([{ machine: null, doc: here }, { machine: 'server', doc: th
 test('the freshest limit reading wins, from any machine', () => {
   assert.equal(data.claude.week.pct, 40);
   assert.equal(data.codex.plan, 'pro');
+  assert.equal(data.antigravity, null);
+  assert.equal(data.cursor, null);
 });
 
 test('scratch folders are one project; a name two machines share gets the machine', () => {
@@ -232,6 +234,18 @@ test('Codex\'s week: its own trail, its estimate as the weight, its earlier week
   const free = prepare([{ machine: null, doc: { ...here, rows: rows.map((r) => ({ ...r, cost: null })) } }], now);
   assert.deepEqual(weekView(free, now, 'codex').top, ['\n/fixtures/u/d', '\n/fixtures/u/c']);
   assert.equal(weekView({ ...d, codex: null }, now, 'codex').none, true);
+
+  const withExtras = prepare([{ machine: null, doc: {
+    ...here,
+    limits: {
+      ...here.limits,
+      antigravity: { at: now - 60_000, plan: 'pro', fiveHour: null, week: { pct: 55, resets, samples: [], trail: [[now - H, 50]] }, weeks: [] },
+      cursor: { at: now - 60_000, plan: 'pro', fiveHour: null, week: { pct: 22, resets, samples: [], trail: [] }, weeks: [] },
+    },
+  } }], now);
+  assert.equal(weekView(withExtras, now, 'antigravity').pct, 55);
+  assert.equal(weekView(withExtras, now, 'cursor').pct, 22);
+  assert.equal(weekView(withExtras, now, 'antigravity').agent, 'antigravity');
 });
 
 test('recent: one entry a project and agent, merged across machines and into Other folders', () => {

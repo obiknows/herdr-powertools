@@ -15,6 +15,30 @@
       },
       "group": "Usage",
       "words": "limits tokens cost pace dashboard"
+    },
+    {
+      "title": "Agent Usage: Claude week",
+      "command": "agent-usage.claude",
+      "group": "Usage",
+      "words": "focus claude week"
+    },
+    {
+      "title": "Agent Usage: Codex week",
+      "command": "agent-usage.codex",
+      "group": "Usage",
+      "words": "focus codex week"
+    },
+    {
+      "title": "Agent Usage: Antigravity week",
+      "command": "agent-usage.antigravity",
+      "group": "Usage",
+      "words": "focus antigravity week gemini"
+    },
+    {
+      "title": "Agent Usage: Cursor week",
+      "command": "agent-usage.cursor",
+      "group": "Usage",
+      "words": "focus cursor week"
     }
   ]
 }

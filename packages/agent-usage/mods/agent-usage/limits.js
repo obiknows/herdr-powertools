@@ -10,6 +10,7 @@
 //   short()      the sidebar widget's few words
 
 import { pace, verdict as gauge, burn, BURN_KEEP_MS, usableMsBetween, formatBudget, formatRate, WEEK_MS, HOUR_MS, USABLE_DAY_MS, localMidnight } from "./pace.js";
+import { AGENTS, AGENT_IDS, agentLabel } from "./agents.js";
 
 const DAY_MS = 86_400_000;
 export const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -240,7 +241,8 @@ export function short(b, now) {
 }
 
 // One forecast per agent in sidebar order. Each speaks for that agent's most urgent window.
-export function widgetRows(claude, codex, now) {
+// Call as widgetRows(claude, codex, now) or widgetRows(claude, codex, now, { antigravity, cursor }).
+export function widgetRows(claude, codex, now, extras = {}) {
   const old = claude?.at != null && now - claude.at > 6 * HOUR_MS;
   const blocks = [];
   const add = (agent, label, x, windowMs) => {
@@ -251,15 +253,34 @@ export function widgetRows(claude, codex, now) {
   add("claude", "Claude 5h", claude?.fiveHour, 5 * HOUR_MS);
   add("codex", "Codex", codex?.week, WEEK_MS);
   if (codex?.short) add("codex", `Codex ${dur(codex.short.windowMs)}`, codex.short, codex.short.windowMs);
+  const agy = extras.antigravity;
+  if (agy?.week || (agy && agy.pct != null)) {
+    const week = agy.week ?? agy;
+    add("antigravity", "Antigravity", week, WEEK_MS);
+    if (agy.fiveHour) add("antigravity", "Antigravity 5h", agy.fiveHour, 5 * HOUR_MS);
+  }
+  const cur = extras.cursor;
+  if (cur?.week || (cur && cur.pct != null)) {
+    const week = cur.week ?? cur;
+    add("cursor", "Cursor", week, WEEK_MS);
+    // Cursor's auto % shares the billing reset; surface only the included week in the widget.
+  }
   const ranked = byDanger(blocks, (x) => x.b);
   const rows = [];
-  for (const agent of ["claude", "codex"]) {
+  const readings = {
+    claude,
+    codex: codex?.week,
+    antigravity: agy?.week ?? (agy?.pct != null ? agy : null),
+    cursor: cur?.week ?? (cur?.pct != null ? cur : null),
+  };
+  for (const agent of AGENT_IDS) {
     const worst = ranked.find((x) => x.agent === agent);
     if (!worst) continue;
     const { label, weekly, b } = worst;
-    const stale = agent === "claude" && old;
-    const reading = agent === "claude" ? claude : codex?.week;
-    const bu = weekly && !stale ? burn(reading, reading.at ?? now, now) : null;
+    const meta = AGENTS.find((a) => a.id === agent);
+    const stale = meta?.stale && old;
+    const reading = readings[agent];
+    const bu = weekly && !stale && reading ? burn(reading, reading.at ?? now, now) : null;
     const words = stale ? `as of ${WEEKDAYS[new Date(claude.at).getDay()]} ${clock(claude.at)}` : short(b, now);
     rows.push({ agent, label, weekly, primary: worst === ranked[0], pct: Math.round(b.pct), even: Math.round(b.even * 2) / 2,
       level: b.level, old: stale, words, rate: bu ? `${formatRate(bu.perHour)}%/h` : null });
@@ -271,8 +292,8 @@ export function widgetRows(claude, codex, now) {
 export function widgetForecast(rows, hoveredAgent) {
   const hovered = rows.find((r) => r.agent === hoveredAgent);
   if (hovered) return hovered;
-  if (rows.length === 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
-    return { agent: null, level: "ok", words: "both will last" };
+  if (rows.length >= 2 && rows.every((r) => !r.old && r.level === "ok" && !r.rate)) {
+    return { agent: null, level: "ok", words: rows.length === 2 ? "both will last" : "all will last" };
   }
   return rows.find((r) => r.primary);
 }

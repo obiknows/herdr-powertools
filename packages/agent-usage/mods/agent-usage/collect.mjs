@@ -11,8 +11,8 @@
 //   --now <ms>      the time to count days from (tests)
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
-//   --limits        only Claude's limits (the statusline's file and limits.json): the sidebar
-//                   widget's poll, which must cost no more than that
+//   --limits        Claude statusline + Antigravity/Cursor limit readers (no transcript scan):
+//                   the sidebar widget's poll. Cursor answers are TTL-cached in limits.json.
 //
 // Node >= 18, no dependencies. Prints one JSON document on stdout; errors go to
 // stderr with exit code 1. Missing sources are empty parts, never errors.
@@ -38,6 +38,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { antigravityLimits, cursorLimits } from './providers.mjs';
 
 const V = 3; // the document
 const STATE_V = 1; // history.json and limits.json
@@ -54,6 +55,8 @@ const RECENT_SHORT_MS = 15 * 60000;
 const HOURLY_DAYS = 8; // the days (today included) whose rows keep their hour
 const SETTLED_DAYS = 2; // a day at least this old is merged into history
 const TRAIL_WEEKS = 12; // weekly-limit trails kept
+// Cursor's DashboardService call is kept this long so --limits stays light for the sidebar.
+const CURSOR_TTL_MS = 4 * 60000;
 // A weekly reading this many points under the believed one can be a reset of the limit, not
 // noise (two servers a tick apart). Claude's (claudeStep) and Codex's (codexTrail) are believed
 // once a second reading at least CONFIRM_MS later says it too (Claude's at once when its
@@ -1353,7 +1356,70 @@ function claudeWeek(l, limits) {
   return { key, changed };
 }
 
-const limitsState = (l) => ({ v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {} });
+const limitsState = (l) => ({
+  v: STATE_V,
+  claudeWeeks: l.claudeWeeks ?? {},
+  claudeChecks: l.claudeChecks ?? {},
+  codexWeeks: l.codexWeeks ?? {},
+  antigravityWeeks: l.antigravityWeeks ?? {},
+  cursorWeeks: l.cursorWeeks ?? {},
+  ...(l.cursorCache && typeof l.cursorCache === 'object' ? { cursorCache: l.cursorCache } : {}),
+});
+
+// A %-based weekly trail for Antigravity / Cursor: one sample a minute, keyed by reset time.
+function extraWeek(l, field, lim) {
+  if (!l[field] || typeof l[field] !== 'object') l[field] = {};
+  const weeks = l[field];
+  let key = null, changed = false;
+  if (lim?.week && lim.week.resets != null && lim.week.pct != null) {
+    key = String(lim.week.resets);
+    const trail = pairs(weeks[key]);
+    const at = lim.at ?? Date.now();
+    const last = trail[trail.length - 1];
+    if (!last || last[1] !== lim.week.pct || at - last[0] > 60_000) {
+      trail.push([at, lim.week.pct]);
+      weeks[key] = trail.slice(-480);
+      changed = true;
+    } else {
+      weeks[key] = trail;
+    }
+    lim.week.trail = weeks[key];
+    if (!Array.isArray(lim.week.samples)) lim.week.samples = [];
+    if (!Array.isArray(lim.week.restarts)) lim.week.restarts = [];
+  }
+  const keys = Object.keys(weeks).sort((a, b) => Number(a) - Number(b));
+  while (keys.length > TRAIL_WEEKS) { delete weeks[keys.shift()]; changed = true; }
+  if (lim) lim.weeks = earlierWeeks(weeks, key);
+  return { key, changed };
+}
+
+async function readExtraLimits(home, l, now) {
+  let antigravity = null, cursor = null;
+  try { antigravity = await antigravityLimits(home, now); } catch { /* fail closed */ }
+  const cache = l?.cursorCache;
+  if (cache && typeof cache === 'object' && cache.week && Number.isFinite(cache.at) && now - cache.at < CURSOR_TTL_MS) {
+    cursor = {
+      at: cache.at,
+      plan: cache.plan ?? null,
+      week: { ...cache.week, samples: cache.week.samples ?? [], trail: cache.week.trail ?? [], restarts: cache.week.restarts ?? [] },
+      fiveHour: cache.fiveHour ?? null,
+      weeks: [],
+      via: cache.via ?? 'cache',
+    };
+  } else {
+    try { cursor = await cursorLimits(home, now); } catch { /* fail closed */ }
+    if (cursor?.week) {
+      l.cursorCache = {
+        at: cursor.at,
+        plan: cursor.plan ?? null,
+        week: { pct: cursor.week.pct, resets: cursor.week.resets },
+        fiveHour: cursor.fiveHour ?? null,
+        via: cursor.via ?? null,
+      };
+    }
+  }
+  return { antigravity, cursor };
+}
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
@@ -1398,7 +1464,8 @@ function readState(file, empty) {
 const bigger = (a, b) => a.n > b.n || (a.n === b.n && a.in + a.out + a.cr + a.cw > b.in + b.out + b.cr + b.cw);
 
 // Merges settled days into history and returns rows and sessions to show.
-function history(stateDir, res, limits, codex, now) {
+// `extras`: { antigravity, cursor } optional limit readings to trail in limits.json.
+function history(stateDir, res, limits, codex, now, extras = null) {
   const settled = dayShift(res.today, -SETTLED_DAYS);
   const daily = new Map();
   for (const r of res.rows) {
@@ -1433,9 +1500,10 @@ function history(stateDir, res, limits, codex, now) {
     for (const s of hs.values()) if (s.d < res.hourlyFrom) sessOut.push(s);
 
     const lfile = path.join(stateDir, 'limits.json');
-    const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {} }));
-    const xweeks = l.codexWeeks && typeof l.codexWeeks === 'object' ? l.codexWeeks : {};
+    const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {}, antigravityWeeks: {}, cursorWeeks: {} }));
     let lchanged = false;
+    if (extras?.cursorCache) { l.cursorCache = extras.cursorCache; lchanged = true; }
+    const xweeks = l.codexWeeks && typeof l.codexWeeks === 'object' ? l.codexWeeks : {};
     // Codex: every window the transcripts still hold joins the one kept under a reset close to
     // its own; the trail, its restarts and the reading are worked out again from both.
     let xkey = null, xnow = null;
@@ -1459,8 +1527,19 @@ function history(stateDir, res, limits, codex, now) {
       key = r.key;
       if (r.changed) lchanged = true;
     }
+    let akey = null, ckey = null;
+    if (extras?.antigravity) {
+      const r = extraWeek(l, 'antigravityWeeks', extras.antigravity);
+      akey = r.key;
+      if (r.changed) lchanged = true;
+    }
+    if (extras?.cursor) {
+      const r = extraWeek(l, 'cursorWeeks', extras.cursor);
+      ckey = r.key;
+      if (r.changed) lchanged = true;
+    }
     l.codexWeeks = xweeks;
-    if (lchanged || ((key !== null || xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+    if (lchanged || ((key !== null || xkey !== null || akey !== null || ckey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
   });
   return { rows: rowsOut, sessions: sessOut };
 }
@@ -1484,25 +1563,50 @@ async function main(argv) {
   const now = opt.now ?? Date.now();
   const stateDir = opt.state === null ? null : opt.state ? path.resolve(opt.state) : path.join(home, '.local', 'state', 'herdr-usage');
 
-  // The sidebar widget's poll: Claude's reading by the same rule as a collection's, from the
-  // statusline's file and limits.json alone.
+  // The sidebar widget's poll: Claude's statusline + Antigravity/Cursor limit readers (no
+  // transcript scan). Cursor is TTL-cached in limits.json so a 60s tick does not hammer the API.
   if (opt.limits) {
     const limits = claudeLimits(home);
-    if (limits && stateDir) {
+    let antigravity = null, cursor = null;
+    let seed = {};
+    if (stateDir) {
+      try {
+        const lfile = path.join(stateDir, 'limits.json');
+        seed = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {}, antigravityWeeks: {}, cursorWeeks: {} }));
+      } catch { seed = {}; }
+    }
+    try { ({ antigravity, cursor } = await readExtraLimits(home, seed, now)); } catch {}
+    if (stateDir) {
       try {
         fs.mkdirSync(stateDir, { recursive: true });
         withLock(stateDir, () => {
           const lfile = path.join(stateDir, 'limits.json');
-          const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {} }));
-          const { key, changed } = claudeWeek(l, limits);
-          if (changed || (key !== null && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+          const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {}, antigravityWeeks: {}, cursorWeeks: {} }));
+          if (seed.cursorCache) l.cursorCache = seed.cursorCache;
+          let changed = false, key = null, akey = null, ckey = null;
+          if (limits) {
+            const r = claudeWeek(l, limits);
+            key = r.key;
+            if (r.changed) changed = true;
+          }
+          if (antigravity) {
+            const r = extraWeek(l, 'antigravityWeeks', antigravity);
+            akey = r.key;
+            if (r.changed) changed = true;
+          }
+          if (cursor) {
+            const r = extraWeek(l, 'cursorWeeks', cursor);
+            ckey = r.key;
+            if (r.changed) changed = true;
+          }
+          if (changed || ((key !== null || akey !== null || ckey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
         });
       } catch (e) {
         process.stderr.write(`collect: limits not kept: ${e.message}\n`);
       }
     }
     if (limits) delete limits.obs;
-    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits } }, null, opt.pretty ? 1 : 0) + '\n');
+    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits, antigravity, cursor } }, null, opt.pretty ? 1 : 0) + '\n');
     return;
   }
 
@@ -1545,12 +1649,24 @@ async function main(argv) {
   const limits = claudeLimits(home);
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
+  let seed = {};
+  if (stateDir) {
+    try {
+      seed = readState(path.join(stateDir, 'limits.json'), () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {}, antigravityWeeks: {}, cursorWeeks: {} }));
+    } catch { seed = {}; }
+  }
+  let extras = { antigravity: null, cursor: null };
+  try { extras = await readExtraLimits(home, seed, now); } catch {}
+  extras.cursorCache = seed.cursorCache ?? null;
   let rows = res.rows;
   let sessions = res.sessions;
   if (stateDir) {
-    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now)); } catch (e) {
+    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now, extras)); } catch (e) {
       process.stderr.write(`collect: history not kept: ${e.message}\n`);
     }
+  } else {
+    if (extras.antigravity?.week) extras.antigravity.weeks = [];
+    if (extras.cursor?.week) extras.cursor.weeks = [];
   }
   if (limits) delete limits.obs;
   // Codex's estimates, from history's rows too, never kept there.
@@ -1589,7 +1705,7 @@ async function main(argv) {
       docker: dk.status,
       dockerMs: dk.ms,
     },
-    limits: { claude: limits, codex },
+    limits: { claude: limits, codex, antigravity: extras.antigravity, cursor: extras.cursor },
     rows,
     sessions,
     older,

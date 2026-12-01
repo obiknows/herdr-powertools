@@ -6,17 +6,19 @@
 // bytes, and limits.json, so the widget believes what the dialog does, a reset of the limit
 // too); without node, they read the cache file and its age themselves. Every CODEX_EVERY, one
 // small `sh` (CODEX_READ) prints the last rate_limits lines of the newest Codex session file, and
-// without one the dialog's snapshot stands in. Every dashboard collection publishes its limits
-// to the widget. Its refresh button reads both agents immediately using the same light poll.
+// without one the dialog's snapshot stands in. The same cadence refreshes Antigravity / Cursor
+// from `--limits` (sqlite + TTL-cached Cursor API). Every dashboard collection publishes its
+// limits to the widget. Its refresh button reads all agents immediately using the same light poll.
 //
 // Each agent has a row for its most urgent window. Hovering previews its forecast in the shared
-// footer. The rail keeps both icons and percentages, with the full reading on hover.
+// footer. The rail keeps icons and percentages, with the full reading on hover.
 
 import { div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, exec, home, appHome, theme, settings, layout, run, checking, agents, shared, setShared, window as app } from "herdr";
 import { fromCache, codexLast, codexPick, sampledCodexWeek, widgetRows, widgetForecast, levelColor } from "./limits.js";
 import { WEEK_MS } from "./pace.js";
+import { AGENT_ICONS } from "./agents.js";
 
 const CACHE = () => `${home()}/.claude/statusline/.usage-cache.json`;
 const COLLECT = () => `${appHome()}/mods/agent-usage/collect.mjs`;
@@ -40,7 +42,7 @@ f=$(ls -1t "$@" | head -n 1)
 tail -c 524288 "$f" | grep '"rate_limits":{' | tail -n 8`;
 const MONO = () => settings()?.font_family ?? "JetBrains Mono";
 // The agents' own icons, in full color, from the app's home.
-export const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg" };
+export const ICON = { ...AGENT_ICONS };
 export const agentIcon = (agent, size) => image(ICON[agent] ?? ICON.claude).w(size).h(size).flex_none();
 
 function find(node, id) {
@@ -62,20 +64,36 @@ function snapshotCodex(s) {
   };
 }
 
+function snapExtra(s, id) {
+  const w = s?.weeks?.[id];
+  if (!w || w.none || w.at == null) return null;
+  return { at: w.at, pct: w.pct ?? null, resets: w.end ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null, plan: s?.[id]?.plan ?? null };
+}
+
 export function publishLimits(s) {
   if ((shared(DASHBOARD_LIMITS)?.at ?? 0) >= s.at) return;
   const w = s.weeks.claude;
   const claude = w?.at != null ? { at: w.at, pct: w.pct ?? null, resets: w.end ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null;
-  setShared(DASHBOARD_LIMITS, { at: s.at, claude, codex: snapshotCodex(s) });
+  setShared(DASHBOARD_LIMITS, {
+    at: s.at,
+    claude,
+    codex: snapshotCodex(s),
+    antigravity: snapExtra(s, "antigravity"),
+    cursor: snapExtra(s, "cursor"),
+  });
 }
 
 export default class Glance {
-  init(cx, role) {
+  init(cx, role, viewProps = {}) {
     this.role = role;
+    // A layout can keep the sidebar on one agent with `props: { agents: ["claude"] }`.
+    this.agents = Array.isArray(viewProps?.agents) ? viewProps.agents : (viewProps?.only === "claude" ? ["claude"] : null);
     this.reading = null;   // Claude's limits and the time of their reading
     this.codex = null;     // { week, short }: the session file's or the snapshot's, by codexPick
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
+    this.extras = { antigravity: null, cursor: null };
+    this.extrasAt = 0;
     this.dashboardAt = 0;
     this.pollId = 0;
     this.refreshing = false;
@@ -97,10 +115,12 @@ export default class Glance {
     this.reading = update.claude;
     this.codex = update.codex;
     this.codexAt = update.at;
+    this.extras = { antigravity: update.antigravity ?? null, cursor: update.cursor ?? null };
+    this.extrasAt = update.at;
     return this.updateShown(now);
   }
 
-  async look(cx, forceCodex, manual = false) {
+  async look(cx, forceSlow, manual = false) {
     if (this.refreshing) return;
     const id = ++this.pollId;
     if (manual) {
@@ -111,8 +131,11 @@ export default class Glance {
     if (this.syncDashboard(now)) cx.notify();
     const dashboardAt = this.dashboardAt;
     try {
-      const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
-      const [local, codex] = await Promise.all([this.readClaude(), checkCodex ? this.readCodex() : this.codex]);
+      const checkCodex = forceSlow || now - this.codexAt >= CODEX_EVERY;
+      const [local, codex] = await Promise.all([
+        this.readClaude(),
+        checkCodex ? this.readCodex() : this.codex,
+      ]);
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
       if (id !== this.pollId || dashboardAt !== this.dashboardAt) return;
@@ -136,7 +159,8 @@ export default class Glance {
   }
 
   updateShown(now) {
-    const shown = widgetRows(this.reading, this.codex, now);
+    let shown = widgetRows(this.reading, this.codex, now, this.extras ?? {});
+    if (this.agents) shown = shown.filter((x) => this.agents.includes(x.agent));
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -145,11 +169,24 @@ export default class Glance {
   }
 
   // Claude's reading: the collector's limits step, else the cache file alone (the highest of the
-  // window, fromCache).
+  // window, fromCache). Also picks up Antigravity/Cursor when the limits step ran (checked).
   async readClaude() {
     try {
       const r = await exec("node", [COLLECT(), "--limits"], { timeout: LIMITS_TIMEOUT });
-      const c = r.code === 0 ? JSON.parse(r.stdout)?.limits?.claude : undefined;
+      const lim = r.code === 0 ? JSON.parse(r.stdout)?.limits : undefined;
+      const c = lim?.claude;
+      if (lim) {
+        // Keep extras warm even on the Claude tick: --limits already did the light work / TTL.
+        const pack = (x) => {
+          if (!x?.week || x.week.pct == null) return null;
+          return { at: x.at ?? null, pct: x.week.pct, resets: x.week.resets, samples: x.week.samples ?? [], fiveHour: x.fiveHour ?? null, plan: x.plan ?? null };
+        };
+        this.extras = {
+          antigravity: pack(lim.antigravity) ?? this.extras?.antigravity ?? null,
+          cursor: pack(lim.cursor) ?? this.extras?.cursor ?? null,
+        };
+        this.extrasAt = Date.now();
+      }
       if (c === null) return null;
       if (c && typeof c === "object") {
         const w = c.week;

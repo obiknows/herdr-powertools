@@ -136,6 +136,11 @@ test('each widget row speaks for its own most urgent window', () => {
   assert.deepEqual(L.widgetRows(null, { week: week(20) }, now).map((r) => r.agent), ['codex']);
   assert.deepEqual(L.widgetRows(week(20), null, now).map((r) => r.agent), ['claude']);
   assert.deepEqual(L.widgetRows(null, { week: { pct: 70, resets: now } }, now), []);
+  const four = L.widgetRows(week(20), { week: week(10) }, now, {
+    antigravity: { week: week(30) },
+    cursor: { week: week(15) },
+  });
+  assert.deepEqual(four.map((r) => r.agent), ['claude', 'codex', 'antigravity', 'cursor']);
 });
 
 test('the shared widget note previews either agent and restores its default on exit', () => {

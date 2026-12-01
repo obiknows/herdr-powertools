@@ -449,6 +449,15 @@ test('limits', () => {
     week: { pct: 9, resets: 1795969395000, trail: [[Date.parse('2026-11-20T09:02:00Z'), 6], [Date.parse('2026-11-21T10:05:00Z'), 9]], restarts: [], samples: [] },
     weeks: [],
   });
+  assert.equal(base.limits.antigravity, null);
+  assert.equal(base.limits.cursor, null);
+});
+
+test('--limits includes Antigravity/Cursor keys (null without IDE state under --home)', () => {
+  const d = run(fx.home, ['--limits', '--no-state']);
+  assert.equal(d.limits.claude.week.pct, 58);
+  assert.equal(d.limits.antigravity, null);
+  assert.equal(d.limits.cursor, null);
 });
 
 test('recent: what each project spent in the last 60 and 15 minutes, with and without ripgrep', () => {
@@ -475,7 +484,7 @@ test('an empty home is an empty document, not an error', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-empty-'));
   for (const mode of ['file', 'norg']) {
     const d = run(home, [], mode);
-    assert.deepEqual([d.rows, d.sessions, d.limits, d.older, d.top, d.punch, d.punchDays, d.recent, d.took.docker], [[], [], { claude: null, codex: null }, { activity: [], tokens: [] }, [], [], 0, [], 'ok']);
+    assert.deepEqual([d.rows, d.sessions, d.limits, d.older, d.top, d.punch, d.punchDays, d.recent, d.took.docker], [[], [], { claude: null, codex: null, antigravity: null, cursor: null }, { activity: [], tokens: [] }, [], [], 0, [], 'ok']);
   }
   assert.ok(fs.existsSync(path.join(home, '.local', 'state', 'herdr-usage', 'history.json')));
 });

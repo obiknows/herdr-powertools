@@ -34,6 +34,7 @@ import { prepare, weekView, rangeView, yearView, burning, tokens, weekSpan, RANG
 import { HOUR_MS, localMidnight, nextLocalMidnight, usableStart, WEEK_MS, evenAt } from "./pace.js";
 import { verdict, limitBlock, paceWords, levelColor, dayWord, clock, dur, dryAt, byDanger, shortWhen as whenShort } from "./limits.js";
 import Glance, { agentIcon, publishLimits } from "./glance.js";
+import { AGENT_IDS, AGENT_LABELS, agentMeta } from "./agents.js";
 import * as alias from "./alias.js";
 
 const HERE = () => `${appHome()}/mods/agent-usage`;
@@ -131,7 +132,7 @@ function share(f) {
 }
 const PLANS = { prolite: "Pro Lite", pro: "Pro", plus: "Plus", team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu", free: "Free" };
 const plan = (p) => (p ? PLANS[p] ?? p[0].toUpperCase() + p.slice(1) : null);
-const AGENTS = { claude: "Claude", codex: "Codex" };
+const AGENTS = AGENT_LABELS;
 // About how wide a text is, px, in the UI font at `size`.
 const textW = (s, size) => s.length * size * 0.56;
 // A color with its alpha multiplied: "#rrggbb" or "#rrggbbaa".
@@ -199,7 +200,7 @@ export default class Usage extends View {
     const role = props()?.role;
     if (role === "side") {
       this.glance = new Glance();
-      this.glance.init(cx, role);
+      this.glance.init(cx, role, props());
       return;
     }
     // Kept: after an `await`, props() may answer for another copy.
@@ -258,7 +259,9 @@ export default class Usage extends View {
         // Not bound: a range, the names or a limit chosen from a shell, for a look at them.
         else if (RANGES.some((r) => r.id === c)) this.range = c;
         else if (c === "names") this.flipNames();
-        else if (c === "claude" || c === "codex") this.focus = c;
+        else if (AGENT_IDS.includes(c) || AGENT_IDS.includes(c.replace(/^agent-usage\./, ""))) {
+          this.focus = c.replace(/^agent-usage\./, "");
+        }
         cx.notify();
       }
     });
@@ -348,8 +351,10 @@ export default class Usage extends View {
       // One view per agent with a weekly limit; the colors are claimed by the limit most in
       // danger first, then by the others' top projects: those that ate a point or more of it
       // (a limit at 1% would otherwise take colors from the range's biggest projects).
-      const weeks = { claude: weekView(data, now, "claude") };
-      if (data.codex) weeks.codex = weekView(data, now, "codex");
+      const weeks = {};
+      for (const id of AGENT_IDS) {
+        if (id === "claude" || data[id]) weeks[id] = weekView(data, now, id);
+      }
       await null;
       const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, WEEK_MS, now) })));
       const claims = [];
@@ -376,6 +381,8 @@ export default class Usage extends View {
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, weeks, claims,
         codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
+        antigravity: data.antigravity ? { at: data.antigravity.at, plan: data.antigravity.plan ?? null } : null,
+        cursor: data.cursor ? { at: data.cursor.at, plan: data.cursor.plan ?? null } : null,
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
       };
@@ -603,19 +610,28 @@ export default class Usage extends View {
     const lx = s?.codex;
     const verdicts = [];
     const rulers = [];
-    for (const agent of ["claude", "codex"]) {
+    for (const agent of AGENT_IDS) {
       const w = weeks[agent];
       if (!w || w.none) continue;
       const b = limitBlock(w.pct, w.end, WEEK_MS, now);
       if (!b) continue;
+      const planName = agent === "codex" ? plan(lx?.plan)
+        : agent === "cursor" ? plan(s?.cursor?.plan)
+        : agent === "antigravity" ? plan(s?.antigravity?.plan)
+        : null;
       verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
-      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: agent === "codex" ? plan(lx?.plan) : null, block: b, view: w });
+      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: planName, block: b, view: w });
     }
     // The shorter windows, when there is a reading of one.
     const fh = weeks.claude?.fiveHour;
     if (fh && fh.pct != null && fh.resets) {
       const b = limitBlock(fh.pct, fh.resets, 5 * HOUR_MS, now);
       if (b) rulers.push({ id: "claude-5h", agent: "claude", week: false, name: "Claude 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
+    }
+    const agy5 = weeks.antigravity?.fiveHour;
+    if (agy5 && agy5.pct != null && agy5.resets) {
+      const b = limitBlock(agy5.pct, agy5.resets, 5 * HOUR_MS, now);
+      if (b) rulers.push({ id: "antigravity-5h", agent: "antigravity", week: false, name: "Antigravity 5 hours", plan: null, block: b, windowMs: 5 * HOUR_MS });
     }
     for (const x of [lx?.primary, lx?.secondary]) {
       if (!x || x.pct == null || !x.resets || !x.windowMinutes || x.windowMinutes >= 10080) continue;
@@ -682,7 +698,7 @@ export default class Usage extends View {
       .px(PAD).pt(6).pb(10).gap(lay.stackNotes ? 8 : CHART_GAP);
     const size = lay.stackNotes ? 19 : lay.W >= 1100 ? HEADLINE : 22;
     const draw = (v) => {
-      const stale = v.agent === "claude" && (this.age() ?? 0) > STALE_DIM;
+      const stale = agentMeta(v.agent).stale && (this.age() ?? 0) > STALE_DIM;
       const note = h_flex().min_w(0).gap(10)
         .child(div().w(3).flex_none().self_stretch().rounded(1.5).bg(stale ? t.dim : levelColor(v.level, t)))
         .child(v_flex().flex_1().min_w(0).gap(3)
@@ -721,8 +737,9 @@ export default class Usage extends View {
     const now = this.snap.at;
     const W = this.rulerW;
     const age = this.age();
-    const stale = r.agent === "claude" && age !== null && age > STALE_SAY;
-    const dim = r.agent === "claude" && age !== null && age > STALE_DIM;
+    const useStale = agentMeta(r.agent).stale;
+    const stale = useStale && age !== null && age > STALE_SAY;
+    const dim = useStale && age !== null && age > STALE_DIM;
     const p = b.pace;
     const tone = levelColor(b.level, t);
     const out = p?.state === "out";
@@ -939,7 +956,7 @@ export default class Usage extends View {
   // The weekly limits with a reading, Claude first.
   weekly() {
     const w = this.snap?.weeks ?? {};
-    return ["claude", "codex"].filter((a) => w[a] && !w[a].none);
+    return AGENT_IDS.filter((a) => w[a] && !w[a].none);
   }
 
   // The switch of the weekly limits, when the charts take turns (narrow).
@@ -1622,7 +1639,7 @@ export default class Usage extends View {
 
   // The weekly limits with earlier weeks: [agent, weeks].
   earlierGroups() {
-    return ["claude", "codex"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
+    return AGENT_IDS.map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
   }
 
   // The year, across the whole width: the calendar (its cells as big as the width allows, within
